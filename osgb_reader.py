@@ -725,6 +725,9 @@ class _Parser:
                     f"{r.path}: Texture2D 解析越界（偏移 {r.pos} > 块结束 {end}）。")
             if r.pos < end:
                 r.pos = end
+        elif r.version < 91:
+            r.skip(8, "Texture2D 尾部字段")
+            self.read_object_field()  # UserDataContainer（version 80 实测）
         else:
             r.skip(34, "Texture2D 尾部字段")
         if id(tex) not in r._texture_ids:
@@ -952,6 +955,8 @@ class _Parser:
             r.bool()  # UseDisplayList
             r.bool()  # UseVertexBufferObjects
             r.bool()
+            if r.version < 91:
+                r.skip(25, "Drawable 附加字段（version 80 实测）")
         if stateset is not None:
             if stateset.get("texture") is not None:
                 geom.texture = stateset["texture"]
