@@ -1,0 +1,71 @@
+name: Build portable Windows package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: portable-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build exe with PyInstaller
+        run: >
+          python -m PyInstaller --noconfirm --windowed --name osgb2gs
+          --add-data "viewer.html;."
+          --add-data "playcanvas.mjs;."
+          --hidden-import PIL.Image
+          --hidden-import osgb_reader
+          app.py
+
+      - name: Assemble portable package
+        shell: pwsh
+        run: |
+          $dist = "dist/osgb2gs"
+          New-Item -ItemType Directory -Force "$dist/bin" | Out-Null
+          Copy-Item (Get-Command node).Source "$dist/bin/node.exe"
+          Copy-Item viewer.html, playcanvas.mjs, playcanvas-LICENSE.txt, README.md $dist
+          Push-Location $dist
+          npm install --omit=dev "@playcanvas/splat-transform@3.13.1"
+          Pop-Location
+          Remove-Item -Recurse -Force "$dist/node_modules/@types" -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$dist/osgb2gs.exe")) { throw "osgb2gs.exe missing" }
+          if (-not (Test-Path "$dist/bin/node.exe")) { throw "node.exe missing" }
+          if (-not (Test-Path "$dist/node_modules/@playcanvas/splat-transform/bin/cli.mjs")) { throw "splat-transform missing" }
+          Compress-Archive -Path "$dist/*" -DestinationPath "osgb2gs-portable.zip" -Force
+          Get-Item osgb2gs-portable.zip | Select-Object Name, Length
+
+      - name: Publish to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "免安装版：下载 osgb2gs-portable.zip，解压后双击 osgb2gs.exe 即可使用。无需安装 Python、Node，无需联网；.ply、.sog 输出和内置查看器均可离线使用。"
+          gh release view v1.0.0 *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v1.0.0 osgb2gs-portable.zip --title "osgb2gs 免安装版 v1.0.0" --notes $notes
+          } else {
+            gh release upload v1.0.0 osgb2gs-portable.zip --clobber
+          }
