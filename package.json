@@ -1,0 +1,11 @@
+{
+  "name": "osgb2gs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OSGB 无人机航测模型转 3D 高斯泼溅 PLY/SOG 工具 (MVP)",
+  "type": "module",
+  "dependencies": {
+    "@playcanvas/splat-transform": "3.13.1",
+    "playcanvas": "2.25.0"
+  }
+}

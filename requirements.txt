@@ -1,0 +1,5 @@
+# osgb2gs 运行依赖
+numpy>=1.24
+Pillow>=10.0
+# 仅 Windows 打包时需要（build_windows.bat 会自动安装）
+pyinstaller>=6.0; sys_platform == "win32"

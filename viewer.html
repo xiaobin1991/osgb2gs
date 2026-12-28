@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>高斯模型查看器 · osgb2gs</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #101418;
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; color: #e8edf2; }
+  #app-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #panel { position: absolute; top: 14px; left: 14px; width: 300px; max-width: calc(100vw - 28px);
+    background: rgba(18, 24, 32, .92); border: 1px solid #2b3644; border-radius: 12px;
+    padding: 14px 16px; backdrop-filter: blur(6px); }
+  #panel h1 { font-size: 16px; margin: 0 0 4px; }
+  #panel .sub { font-size: 12px; color: #93a3b5; margin-bottom: 12px; line-height: 1.5; }
+  .row { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; align-items: center; }
+  button, .filebtn { background: #1f6feb; color: #fff; border: 0; border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; cursor: pointer; }
+  button.secondary, .filebtn { background: #26313f; color: #dbe5f0; border: 1px solid #38485c; }
+  button:hover, .filebtn:hover { filter: brightness(1.15); }
+  label { font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  input[type="range"] { flex: 1; }
+  #info { font-size: 12px; color: #b9c7d6; line-height: 1.7; word-break: break-all;
+    border-top: 1px solid #2b3644; margin-top: 10px; padding-top: 10px; white-space: pre-wrap; }
+  #status { font-size: 12px; color: #ffd479; min-height: 16px; }
+  #drop { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(31, 111, 235, .18); border: 3px dashed #1f6feb; z-index: 10;
+    font-size: 22px; pointer-events: none; }
+  #hint { position: absolute; right: 14px; bottom: 12px; font-size: 12px; color: #7e8fa3;
+    background: rgba(18,24,32,.75); padding: 6px 10px; border-radius: 8px; }
+</style>
+<script type="importmap">
+{ "imports": { "playcanvas": "./playcanvas.mjs" } }
+</script>
+</head>
+<body>
+<canvas id="app-canvas"></canvas>
+<div id="drop">松开鼠标，加载高斯模型</div>
+
+<div id="panel">
+  <h1>高斯模型查看器</h1>
+  <div class="sub">支持 .ply / .sog（3D Gaussian Splatting）。把文件拖进窗口，或点下面按钮选择。</div>
+  <div class="row">
+    <label class="filebtn" for="file-input">打开 .ply / .sog</label>
+    <input id="file-input" type="file" accept=".ply,.sog" hidden>
+    <button id="reset-view" class="secondary">重置视角</button>
+  </div>
+  <div class="row">
+    <label><input id="zup" type="checkbox" checked> Z-up 数据（航测默认）</label>
+  </div>
+  <div class="sub" style="margin:0">osgb2gs 默认输出 Z-up（保持航测坐标），勾选时查看器会把模型立正显示；
+  若模型是其它工具生成的 Y-up（如 COLMAP 训练结果），请取消勾选。</div>
+  <div class="row">
+    <span style="font-size:13px">距离</span>
+    <input id="dist" type="range" min="1" max="1000" value="300">
+  </div>
+  <div id="status"></div>
+  <div id="info">尚未加载模型。</div>
+</div>
+<div id="hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移 · 双指捏合缩放</div>
+
+<script type="module">
+import * as pc from 'playcanvas';
+
+const canvas = document.getElementById('app-canvas');
+const infoEl = document.getElementById('info');
+const statusEl = document.getElementById('status');
+const zupEl = document.getElementById('zup');
+const distEl = document.getElementById('dist');
+
+const app = new pc.Application(canvas, {
+  mouse: new pc.Mouse(canvas),
+  touch: new pc.TouchDevice(canvas),
+  graphicsDeviceOptions: { antialias: false }
+});
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+window.addEventListener('resize', () => app.resizeCanvas());
+
+const camera = new pc.Entity('camera');
+camera.addComponent('camera', {
+  clearColor: new pc.Color(0.06, 0.08, 0.10),
+  nearClip: 0.05,
+  farClip: 100000,
+  fov: 55
+});
+app.root.addChild(camera);
+
+const light = new pc.Entity('light');
+light.addComponent('light', { type: 'directional', intensity: 1 });
+light.setEulerAngles(45, 30, 0);
+app.root.addChild(light);
+
+let splatEntity = null;
+let currentAsset = null;
+let currentObjectUrl = null;
+let modelCenter = new pc.Vec3(0, 0, 0);   // 世界坐标下的模型中心
+let modelRadius = 10;
+let homeView = null;
+
+// ---- 轨道相机（自实现，避免依赖示例脚本）----
+const orbit = { yaw: 35, pitch: -28, dist: 30, target: new pc.Vec3() };
+function applyCamera() {
+  const yaw = orbit.yaw * Math.PI / 180;
+  const pitch = orbit.pitch * Math.PI / 180;
+  const cp = Math.cos(pitch);
+  const pos = new pc.Vec3(
+    orbit.target.x + orbit.dist * cp * Math.sin(yaw),
+    orbit.target.y - orbit.dist * Math.sin(pitch),
+    orbit.target.z + orbit.dist * cp * Math.cos(yaw)
+  );
+  camera.setPosition(pos);
+  camera.lookAt(orbit.target);
+  // 距离滑杆与相机距离同步（对数刻度）
+  const t = (Math.log10(Math.max(orbit.dist, 0.1)) + 1) / 5; // 0.1m..10000m
+  distEl.value = String(Math.round(Math.min(1, Math.max(0, t)) * 1000));
+}
+distEl.addEventListener('input', () => {
+  const t = Number(distEl.value) / 1000;
+  orbit.dist = Math.pow(10, t * 5 - 1);
+  applyCamera();
+});
+
+const pointers = new Map();
+let lastPinch = 0;
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
+});
+canvas.addEventListener('pointermove', e => {
+  const prev = pointers.get(e.pointerId);
+  if (!prev) return;
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: prev.button });
+  if (pointers.size === 2) {
+    const pts = [...pointers.values()];
+    const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    if (lastPinch > 0 && d > 0) {
+      orbit.dist = clampDist(orbit.dist * lastPinch / d);
+    }
+    lastPinch = d;
+  } else if (prev.button === 2 || e.shiftKey) {
+    // 平移：按相机右/上方向移动目标点
+    const scale = orbit.dist * 0.0016;
+    const right = camera.right.clone().mulScalar(-dx * scale);
+    const up = camera.up.clone().mulScalar(dy * scale);
+    orbit.target.add(right).add(up);
+  } else {
+    orbit.yaw -= dx * 0.35;
+    orbit.pitch = Math.max(-89, Math.min(89, orbit.pitch - dy * 0.35));
+  }
+  applyCamera();
+});
+function endPointer(e) { pointers.delete(e.pointerId); lastPinch = 0; }
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  orbit.dist = clampDist(orbit.dist * Math.exp(e.deltaY * 0.0012));
+  applyCamera();
+}, { passive: false });
+function clampDist(d) { return Math.max(modelRadius * 0.02, Math.min(modelRadius * 50 + 100, d)); }
+
+function frameModel() {
+  orbit.target.copy(modelCenter);
+  orbit.yaw = 35; orbit.pitch = -28;
+  orbit.dist = Math.max(modelRadius * 2.2, 1);
+  camera.camera.nearClip = Math.max(orbit.dist / 1000, 0.01);
+  camera.camera.farClip = orbit.dist * 100 + modelRadius * 10;
+  homeView = { yaw: orbit.yaw, pitch: orbit.pitch, dist: orbit.dist,
+               target: orbit.target.clone() };
+  applyCamera();
+}
+document.getElementById('reset-view').addEventListener('click', () => {
+  if (homeView) {
+    orbit.yaw = homeView.yaw; orbit.pitch = homeView.pitch;
+    orbit.dist = homeView.dist; orbit.target.copy(homeView.target);
+    applyCamera();
+  } else frameModel();
+});
+
+function applyZUp() {
+  if (!splatEntity) return;
+  // Z-up 数据绕 X 轴 -90° 立正：(x,y,z) -> (x,z,-y)
+  splatEntity.setLocalEulerAngles(zupEl.checked ? -90 : 0, 0, 0);
+  updateCenterFromAabb();
+  frameModel();
+}
+zupEl.addEventListener('change', applyZUp);
+
+let lastAabb = null;
+function updateCenterFromAabb() {
+  if (!lastAabb) return;
+  const c = lastAabb.center, h = lastAabb.halfExtents;
+  modelRadius = Math.max(Math.hypot(h.x, h.y, h.z), 0.5);
+  modelCenter = zupEl.checked ? new pc.Vec3(c.x, c.z, -c.y) : c.clone();
+}
+
+function fmtSize(n) {
+  if (n == null) return '未知';
+  if (n > 1e9) return (n / 1e9).toFixed(2) + ' GB';
+  if (n > 1e6) return (n / 1e6).toFixed(2) + ' MB';
+  if (n > 1e3) return (n / 1e3).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+async function sniffPlyCoordinate(file) {
+  // 读 PLY 头注释 coordinate_system，自动设置 Z-up 开关（osgb2gs 输出带此注释）
+  try {
+    const head = await file.slice(0, 8192).text();
+    if (/coordinate_system\s+Y-up/.test(head)) zupEl.checked = false;
+    else if (/coordinate_system\s+Z-up/.test(head)) zupEl.checked = true;
+    const m = head.match(/origin_offset\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)/);
+    return m ? `坐标原点偏移: ${m[1]}, ${m[2]}, ${m[3]}（真实坐标 = 显示坐标 + 偏移）` : '';
+  } catch { return ''; }
+}
+
+function loadAsset(url, filename, sizeBytes, extraInfo) {
+  statusEl.textContent = '加载中… ' + filename;
+  if (splatEntity) { splatEntity.destroy(); splatEntity = null; }
+  if (currentAsset) { app.assets.remove(currentAsset); currentAsset.unload(); }
+  // filename 决定 PlayCanvas 用 ply 还是 sog 解析器（blob URL 本身没有扩展名）
+  const asset = new pc.Asset(filename, 'gsplat', { url, filename });
+  currentAsset = asset;
+  asset.on('error', err => {
+    statusEl.textContent = '加载失败：' + err;
+  });
+  asset.ready(() => {
+    splatEntity = new pc.Entity('splat');
+    splatEntity.addComponent('gsplat', { asset });
+    app.root.addChild(splatEntity);
+    splatEntity.setLocalEulerAngles(zupEl.checked ? -90 : 0, 0, 0);
+    const res = asset.resource;
+    lastAabb = res && res.aabb ? res.aabb : null;
+    updateCenterFromAabb();
+    frameModel();
+    statusEl.textContent = '';
+    const lines = [
+      '文件: ' + filename,
+      '大小: ' + fmtSize(sizeBytes),
+      '高斯数: ' + (res && res.numSplats != null ? res.numSplats.toLocaleString() : '未知')
+    ];
+    if (lastAabb) {
+      const c = lastAabb.center, h = lastAabb.halfExtents;
+      lines.push(`包围盒中心: ${c.x.toFixed(2)}, ${c.y.toFixed(2)}, ${c.z.toFixed(2)}`);
+      lines.push(`包围盒尺寸: ${(h.x * 2).toFixed(2)} × ${(h.y * 2).toFixed(2)} × ${(h.z * 2).toFixed(2)} m`);
+    }
+    if (extraInfo) lines.push(extraInfo);
+    infoEl.textContent = lines.join('\n');
+  });
+  app.assets.add(asset);
+  app.assets.load(asset);
+}
+
+async function loadFile(file) {
+  if (!/\.(ply|sog)$/i.test(file.name)) {
+    statusEl.textContent = '只支持 .ply / .sog 文件。';
+    return;
+  }
+  const extra = file.name.toLowerCase().endsWith('.ply')
+    ? await sniffPlyCoordinate(file) : '';
+  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+  currentObjectUrl = URL.createObjectURL(file);
+  loadAsset(currentObjectUrl, file.name, file.size, extra);
+}
+
+document.getElementById('file-input').addEventListener('change', e => {
+  if (e.target.files[0]) loadFile(e.target.files[0]);
+});
+const dropEl = document.getElementById('drop');
+window.addEventListener('dragover', e => { e.preventDefault(); dropEl.style.display = 'flex'; });
+window.addEventListener('dragleave', e => { if (!e.relatedTarget) dropEl.style.display = 'none'; });
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  dropEl.style.display = 'none';
+  const f = e.dataTransfer.files[0];
+  if (f) loadFile(f);
+});
+
+// ?file=<url> 自动加载（桌面工具「查看高斯模型」入口使用）
+const params = new URLSearchParams(location.search);
+const fileParam = params.get('file');
+if (params.get('zup') === '0') zupEl.checked = false;
+if (fileParam) {
+  const name = decodeURIComponent(fileParam.split('/').pop().split('?')[0]);
+  loadAsset(fileParam, name, null, '');
+}
+
+applyCamera();
+app.start();
+</script>
+</body>
+</html>

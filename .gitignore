@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+node_modules/
+dist/
+build/
+*.spec
+osgb2gs-portable.zip
+*.ply
+*.sog
