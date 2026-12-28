@@ -696,13 +696,16 @@ class _Parser:
         r.u32()   # ShadowCompareFunc
         r.u32()   # ShadowTextureMode
         r.f32()   # ShadowAmbient
+        if 98 <= r.version < 112:
+            r.bool()  # version 100 实测的附加标志
         if r.version >= 98:
             # Swizzle user: bool + 字符串（如 "RGBA"）
             if r.bool():
                 r.string()
-            r.u32()  # InternalFormat
-            r.f32()  # MinLOD
-            r.f32()  # MaxLOD
+            if r.version >= 112:
+                r.u32()  # InternalFormat
+                r.f32()  # MinLOD
+                r.f32()  # MaxLOD
         # Image 字段：bool + Image（无 bracket 的特殊布局）
         tex = TextureImage()
         if r.bool():
@@ -710,7 +713,7 @@ class _Parser:
         # Texture2D 尾部字段（TextureWidth/Height/NumMipmapLevels 等）：
         # version 91 样例实测 34 字节；112+ 长度随字段增减（161 探针实测
         # 8/14 字节），有 brackets 时直接跳到块尾，无 brackets 时明确报错。
-        if r.version >= 112:
+        if r.version >= 112 or r.brackets:
             end = r.block_ends[-1] if r.block_ends else None
             if end is None:
                 raise OsgbError(
@@ -731,7 +734,7 @@ class _Parser:
 
     def _read_image(self) -> TextureImage:
         r = self.r
-        if r.version >= 112:
+        if r.version >= 112 or r.brackets:
             cls = r.string()
             if cls != "osg::Image":
                 raise OsgbError(
@@ -821,6 +824,8 @@ class _Parser:
                 f"{r.path}: 不支持的内联数组 type code {type_code}"
                 f"（version {r.version}，偏移 {r.pos}）。")
         comps, dtype = spec
+        if r.brackets:
+            r.bracket_end()  # 数据块 bracket（version 100 实测）
         data = r.vec(count * comps, dtype).reshape(count, comps)
         r.bool()  # normalize 标志（实测）
         r.i32()   # binding
@@ -864,6 +869,8 @@ class _Parser:
             return r.inline_primitives[uid]
         type_code = r.i32()
         mode = r.u32()
+        if r.brackets:
+            r.u32()  # numInstances（version 100 实测，恒为 0）
         kind = _PRIM_TYPE_CODES.get(type_code)
         if kind is None:
             raise OsgbError(
@@ -903,6 +910,8 @@ class _Parser:
         if dtype is None:
             raise OsgbError(f"{r.path}: 不支持的 primitive 类型 {kind}。")
         count = r.u32()
+        if r.brackets:
+            r.bracket_end()  # 索引数据块 bracket（version 100 实测）
         indices = r.vec(count, dtype).astype(np.int64)
         return _triangulate(mode, indices)
 
@@ -963,7 +972,7 @@ class _Parser:
         dropped = 0
         if r.bool():
             count = r.u32()
-            end = r.bracket_end()
+            end = None if r.brackets else r.bracket_end()
             for _ in range(count):
                 tris, d = self._read_inline_primitive()
                 tris_list.append(tris)
@@ -978,6 +987,8 @@ class _Parser:
             # ArrayData user: bool + 内联数组（bool+id+...）
             if not r.bool():
                 return None
+            if r.brackets:
+                r.bracket_end()  # ArrayData bracket（version 100 实测）
             return self._read_inline_array()
 
         geom.positions = _as_float64(array_field(), 3)
@@ -990,8 +1001,12 @@ class _Parser:
         texcoords = []
         if r.bool():
             count = r.u32()
-            end = r.bracket_end()
+            end = None if r.brackets else r.bracket_end()
+            if r.brackets:
+                r.bracket_end()
             for _ in range(count):
+                if r.brackets:
+                    r.bracket_end()  # 每项 bracket（version 100 实测）
                 texcoords.append(self._read_inline_array())
             r.finish_bracket(end, "TexCoordArrayList")
         if texcoords and texcoords[0] is not None:
@@ -999,8 +1014,12 @@ class _Parser:
         # VertexAttribArrayList user + 尾部标志
         if r.bool():
             count = r.u32()
-            end = r.bracket_end()
+            end = None if r.brackets else r.bracket_end()
+            if r.brackets:
+                r.bracket_end()
             for _ in range(count):
+                if r.brackets:
+                    r.bracket_end()
                 self._read_inline_array()
             r.finish_bracket(end, "VertexAttribArrayList")
         r.skip(5, "Geometry 尾部字段")
