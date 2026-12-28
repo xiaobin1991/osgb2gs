@@ -15,24 +15,32 @@ PagedLOD 瓦片树 + Geode/Geometry 网格 + 内嵌 JPEG/PNG 纹理。
     并用 osgconv 写出的 version 161 文件做对照验证。
 
 覆盖范围：
-  - 文件头 magic/type/version/attributes/compressor（"0" 与 "zlib"）；
-  - binary brackets（attributes bit 4）：未知类/未知字段可按块大小跳过；
-    无 brackets 时遇到不支持的类明确报错，绝不静默产出错误几何；
-  - 类：Group、PagedLOD、LOD、Geode、Geometry、MatrixTransform、Transform、
-    Node、StateSet、Material、Texture2D、Image（内嵌 JPEG/PNG、外部引用、
-    原始像素 RGB/RGBA 等）、TexEnv、CullFace、BlendFunc、ShadeModel、
-    DefaultUserDataContainer、各类 ValueObject、Vertex/ElementBufferObject；
+  - 文件头 magic/type/version/attributes/compressor（"0"、zlib，
+    个别写入方的 gzip/lzma/bz2 封装按魔数尝试）；
+  - binary brackets（attributes bit 4）：未知类按块大小跳过，已知类
+    布局不符时也只跳过该对象并警告，不拖垮整文件；无 brackets 时
+    遇到不支持的类明确报错，绝不静默产出错误几何；
+  - 类：Group、PagedLOD、LOD、Geode、Geometry、MatrixTransform、
+    PositionAttitudeTransform、Switch、Billboard、LightSource、Transform、
+    Node、StateSet、Material、Texture1D/2D/3D/CubeMap、Image（内嵌
+    JPEG/PNG、外部引用自动加载同目录文件、原始像素多格式、DXT1/3/5）、
+    TexEnv、CullFace、BlendFunc、ShadeModel、PolygonMode 等常见
+    StateAttribute、DefaultUserDataContainer、各类 ValueObject、
+    Vertex/ElementBufferObject；
   - version < 112 的内联数组/primitive 特殊格式（id+type code+count+data），
     version >= 112 的普通对象数组（osg::Vec3Array 等）与 primitive 对象；
-  - DrawElements UByte/UShort/UInt、DrawArrays、DrawArrayLengths，
+  - DrawElements UByte/UShort/UInt/UInt64、DrawArrays、DrawArrayLengths，
     GL 三角形/条带/扇形/四边形/四边形条带转索引三角形（点/线丢弃并计数）；
-  - 共享对象 id 引用、节点变换矩阵累乘、PagedLOD 子文件引用名。
+  - 共享对象 id 引用、节点变换矩阵累乘、PagedLOD 子文件引用名；
+  - 自适应探测：Image 类名字段、对象列表布局、对象化数组/primitive
+    附加字段对齐、内联数组未知 type code（bracket 推导）。
 
-版本差异处理（version 为 OSG SO version：80=3.0，91=3.2，131=3.5 开发版，
-161=3.6）：纹理 swizzle 自 98 起；数组/primitive 对象化自 112 起；
-bracket 块大小自 149 起为 int64；Drawable 成为 Node 自 154 起。
-112–153 区间（如 DJI Terra 的 version 131）按 112+ 布局解析并靠 brackets
-跳过未知字段，未经真实 DJI 数据验证，见 README 的限制说明。
+版本差异处理（version 为 OSG SO version：80=3.0，91=3.2，100≈3.4，
+131=3.5 开发版，161=3.6）：纹理 swizzle 自 98 起；数组/primitive 对象化
+自 112 起；bracket 块大小自 149 起为 int64；Drawable 成为 Node 自 154 起。
+真实文件已实测 version 80 / 91 / 100 单瓦片或全量与 161 探针；
+112–153 区间（如 DJI Terra 的 version 131）按对象化布局 + brackets
+自适应解析，未经真实 DJI 数据验证，见 README 的限制说明。
 """
 from __future__ import annotations
 
@@ -344,6 +352,59 @@ def _triangulate(mode: int, indices: np.ndarray) -> tuple[np.ndarray, int]:
     return np.zeros((0, 3), dtype=np.int64), 1
 
 
+def _infer_array_spec(data_bytes: int, count: int, expected_comps):
+    """由数据字节数推导 (分量数, dtype)：优先期望分量数，其次 4/3/2/1。"""
+    if count <= 0 or data_bytes % count:
+        return None
+    per = data_bytes // count
+    candidates = [expected_comps] if expected_comps else [4, 3, 2, 1]
+    for comps in candidates:
+        if comps and per % comps == 0:
+            itemsize = per // comps
+            dtype = {1: np.uint8, 2: np.float16, 4: np.float32,
+                     8: np.float64}.get(itemsize)
+            if dtype is not None:
+                return comps, dtype
+    return None
+
+
+def _decode_dxt(raw: bytes, width: int, height: int, kind: int) -> np.ndarray:
+    """DXT1/DXT3/DXT5 (S3TC/BC1-BC3) 纯 numpy 解码，返回 HxWx3 float32，
+    row0=图像顶部（原始数据为 GL 自下而上行序，解码后翻转）。"""
+    bw, bh = (width + 3) // 4, (height + 3) // 4
+    block_size = 8 if kind == 1 else 16
+    need = bw * bh * block_size
+    if len(raw) < need:
+        raise OsgbError(
+            f"DXT{kind} 纹理数据不足（{len(raw)} 字节，{width}x{height} "
+            f"需要 {need}）。")
+    blocks = np.frombuffer(raw[:need], dtype=np.uint8).reshape(bh, bw, block_size)
+    color = blocks[:, :, block_size - 8:]
+    c0 = color[:, :, 0].astype(np.uint16) | (color[:, :, 1].astype(np.uint16) << 8)
+    c1 = color[:, :, 2].astype(np.uint16) | (color[:, :, 3].astype(np.uint16) << 8)
+
+    def expand(c):
+        r = ((c >> 11) & 31).astype(np.float32) / 31.0
+        g = ((c >> 5) & 63).astype(np.float32) / 63.0
+        b = (c & 31).astype(np.float32) / 31.0
+        return np.stack([r, g, b], axis=-1)
+
+    col0, col1 = expand(c0), expand(c1)
+    four = (c0 > c1) | (kind != 1)
+    col2 = np.where(four[..., None], (2 * col0 + col1) / 3, (col0 + col1) / 2)
+    col3 = np.where(four[..., None], (col0 + 2 * col1) / 3, 0.0)
+    palette = np.stack([col0, col1, col2, col3], axis=2)  # bh,bw,4,3
+    bits = color[:, :, 4:].astype(np.uint32)
+    word = (bits[:, :, 0] | (bits[:, :, 1] << 8)
+            | (bits[:, :, 2] << 16) | (bits[:, :, 3] << 24))
+    idx = (word[:, :, None] >> (2 * np.arange(16, dtype=np.uint32))) & 3
+    pixels = palette[np.arange(bh)[:, None, None], np.arange(bw)[None, :, None],
+                     idx]  # bh,bw,16,3
+    img = pixels.reshape(bh, bw, 4, 4, 3).transpose(0, 2, 1, 3, 4)
+    img = img.reshape(bh * 4, bw * 4, 3)[:height, :width]
+    return np.ascontiguousarray(img[::-1].astype(np.float32))
+
+
 class _Parser:
     def __init__(self, reader: _Reader):
         self.r = reader
@@ -380,6 +441,17 @@ class _Parser:
         r.block_ends.append(end)
         try:
             obj = handler(self, class_name)
+        except OsgbError as e:
+            # 有 brackets 时单个对象布局不符不应拖垮整个文件：
+            # 按块尾跳过该对象并警告（几何对象被跳过时警告中可见）。
+            if end is None or end > len(r.data):
+                raise
+            r.warnings.append(
+                f"类 {class_name} 解析失败已按 bracket 跳过（{e}）")
+            r.pos = end
+            obj = NodeData(class_name=class_name)
+            r.shared[uid] = obj
+            return obj
         finally:
             r.block_ends.pop()
         r.shared[uid] = obj
@@ -429,7 +501,66 @@ class _Parser:
             node._stateset = ss  # type: ignore[attr-defined]
 
     def read_children(self, node: NodeData) -> None:
-        node.children = self.read_user_list(self.read_object)
+        # 子节点可能是 Node，也可能是 Geometry（version>=154 Drawable
+        # 成为 Node 后 Geometry 直接挂在 Group 下）。
+        for child in self.read_user_list(self.read_object):
+            if isinstance(child, GeometryData):
+                node.geometries.append(child)
+            elif isinstance(child, NodeData):
+                node.children.append(child)
+
+    def _peek_string(self, pos: int):
+        """窥探 pos 处的长度前缀字符串，返回 (字符串, 结束偏移) 或 None。"""
+        r = self.r
+        if pos + 4 > len(r.data):
+            return None
+        n = struct.unpack_from("<i", r.data, pos)[0]
+        if n < 0 or n > 256 or pos + 4 + n > len(r.data):
+            return None
+        raw = r.data[pos + 4:pos + 4 + n]
+        try:
+            return raw.decode("utf-8"), pos + 4 + n
+        except UnicodeDecodeError:
+            return None
+
+    def read_object_maybe_field(self):
+        """自适应读对象：兼容 bool+对象 与 直接对象 两种字段布局。"""
+        r = self.r
+        peeked = self._peek_string(r.pos)
+        if peeked and peeked[0].startswith("osg"):
+            return self.read_object()
+        if r.pos < len(r.data) and r.data[r.pos] in (0, 1):
+            peeked = self._peek_string(r.pos + 1)
+            if r.data[r.pos] == 0 or (peeked and peeked[0].startswith("osg")):
+                return self.read_object_field()
+        return self.read_object()
+
+    def read_object_list_adaptive(self) -> list:
+        """自适应读对象列表：兼容 count+对象、bool+count+[bracket]+对象。"""
+        r = self.r
+        # bool + count 布局：首字节 0/1 且其后 count 合理、再后是类名/bool
+        if r.pos + 5 <= len(r.data) and r.data[r.pos] in (0, 1):
+            count = struct.unpack_from("<I", r.data, r.pos + 1)[0]
+            if count <= 100000:
+                after = r.pos + 5
+                peeked = self._peek_string(after)
+                bracketed = False
+                if r.brackets and after + 4 <= len(r.data):
+                    size = struct.unpack_from("<i", r.data, after)[0]
+                    bracketed = 0 < size <= len(r.data) - after
+                if count == 0 or bracketed or (
+                        peeked and peeked[0].startswith("osg")) or (
+                        after < len(r.data) and r.data[after] in (0, 1)):
+                    return self.read_user_list(self.read_object_maybe_field)
+        count = r.u32()
+        if count > 100000:
+            raise OsgbError(
+                f"{r.path}: 偏移 {r.pos - 4} 处对象列表 count={count} 不合理，"
+                "解析可能已错位。")
+        end = r.bracket_end()
+        items = [self.read_object_maybe_field() for _ in range(count)]
+        r.finish_bracket(end, "对象列表")
+        return items
 
     # -- 具体类 -----------------------------------------------------------
     def cls_node(self, class_name: str) -> NodeData:
@@ -533,6 +664,82 @@ class _Parser:
         self.read_node_base(node)
         self.read_children(node)
         self.r.i32()  # ReferenceFrame
+        return node
+
+    def cls_position_attitude_transform(self, class_name: str) -> NodeData:
+        # wrapper 含 Group：Children 在前，随后 Position/Attitude/Scale/
+        # PivotPoint（Vec3d/Quat/Vec3d/Vec3d）与 ReferenceFrame。
+        # 合成文件验证；真实文件若字段顺序不同，有 brackets 时可跳过。
+        r = self.r
+        node = NodeData(class_name=class_name)
+        self.read_object_base(node)
+        self.read_node_base(node)
+        self.read_children(node)
+        position = r.vec(3, np.float64)
+        quat = r.vec(4, np.float64)  # x, y, z, w
+        scale = r.vec(3, np.float64)
+        pivot = r.vec(3, np.float64)
+        r.i32()  # ReferenceFrame
+        x, y, z, w = quat
+        n = np.sqrt(x * x + y * y + z * z + w * w)
+        if n > 1e-12:
+            x, y, z, w = x / n, y / n, z / n, w / n
+        # 列向量约定旋转矩阵，转置为 OSG 行向量约定
+        rot = np.array([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]).T
+        m = np.eye(4)
+        m[:3, :3] = np.diag(scale) @ rot
+        # p' = (p - pivot) * S * R + position（行向量）
+        m[3, :3] = position - pivot @ m[:3, :3]
+        node.matrix = m
+        return node
+
+    def cls_switch(self, class_name: str) -> NodeData:
+        r = self.r
+        node = NodeData(class_name=class_name)
+        self.read_object_base(node)
+        self.read_node_base(node)
+        self.read_children(node)
+        # ValueList user: bool + count + [bracket] + bool 序列
+        if r.bool():
+            count = r.u32()
+            end = r.bracket_end()
+            r.skip(count, "Switch ValueList")
+            r.finish_bracket(end, "Switch ValueList")
+        r.bool()  # NewChildDefaultValue
+        return node
+
+    def cls_billboard(self, class_name: str) -> NodeData:
+        # Geode 子类：Drawables 在前，随后 Mode/Axis/Normal/PositionList
+        r = self.r
+        node = NodeData(class_name=class_name)
+        self.read_object_base(node)
+        self.read_node_base(node)
+        for d in self.read_user_list(self.read_object):
+            if isinstance(d, GeometryData):
+                node.geometries.append(d)
+        r.i32()  # Mode
+        r.vec(3, np.float32)  # Axis
+        r.vec(3, np.float32)  # Normal
+        if r.bool():  # PositionList user
+            count = r.u32()
+            end = r.bracket_end()
+            r.skip(count * 12, "Billboard PositionList")
+            r.finish_bracket(end, "Billboard PositionList")
+        return node
+
+    def cls_light_source(self, class_name: str) -> NodeData:
+        r = self.r
+        node = NodeData(class_name=class_name)
+        self.read_object_base(node)
+        self.read_node_base(node)
+        self.read_children(node)
+        self.read_object_field()  # Light
+        r.i32()   # ReferenceFrame
+        r.bool()  # CullingActive
         return node
 
     # -- StateSet / 材质 / 纹理 -------------------------------------------
@@ -670,6 +877,49 @@ class _Parser:
         elif name == "AlphaFunc":
             r.i32()
             r.f32()
+        elif name == "PolygonMode":
+            r.i32()  # Face
+            r.i32()  # ModeFront
+            if r.version >= 112:
+                r.i32()  # ModeBack
+        elif name in ("LineWidth", "FrontFace", "LogicOp", "BlendEquation"):
+            r.i32() if name != "LineWidth" else r.f32()
+            if name == "BlendEquation" and r.version >= 112:
+                r.i32()  # EquationAlpha
+        elif name == "Point":
+            r.f32()                 # Size
+            r.vec(3, np.float32)    # SizeAttenuation
+            r.f32()                 # MinSize
+            r.f32()                 # MaxSize
+            r.f32()                 # FadeThresholdSize
+        elif name == "PolygonOffset":
+            r.f32()
+            r.f32()
+        elif name == "ColorMask":
+            for _ in range(4):
+                r.bool()
+        elif name == "LightModel":
+            r.vec(4, np.float32)    # AmbientIntensity
+            r.i32()                 # ColorControl
+            r.bool()                # LocalViewer
+            r.bool()                # TwoSided
+        elif name == "Hint":
+            r.i32()
+            r.i32()
+        elif name == "Scissor":
+            for _ in range(4):
+                r.i32()
+        elif name == "Stencil":
+            for _ in range(6):
+                r.i32()
+        elif name == "TexGen":
+            r.i32()  # Mode
+            for _ in range(4):  # PlaneS/T/R/Q user: bool + Vec4d
+                if r.bool():
+                    r.vec(4, np.float64)
+        elif name == "ClipPlane":
+            r.i32()
+            r.vec(4, np.float64)
         else:
             raise OsgbError(f"{r.path}: 不支持的 StateAttribute 类 {class_name}。")
         return {"kind": name.lower()}
@@ -706,10 +956,14 @@ class _Parser:
                 r.u32()  # InternalFormat
                 r.f32()  # MinLOD
                 r.f32()  # MaxLOD
-        # Image 字段：bool + Image（无 bracket 的特殊布局）
+        # Image 字段：bool + Image（CubeMap 有 6 个面，只取第一个可用面）
+        n_images = 6 if class_name.endswith("TextureCubeMap") else 1
         tex = TextureImage()
-        if r.bool():
-            tex = self._read_image()
+        for _ in range(n_images):
+            if r.bool():
+                img = self._read_image()
+                if tex.image is None and img.image is not None:
+                    tex = img
         # Texture2D 尾部字段（TextureWidth/Height/NumMipmapLevels 等）：
         # version 91 样例实测 34 字节；112+ 长度随字段增减（161 探针实测
         # 8/14 字节），有 brackets 时直接跳到块尾，无 brackets 时明确报错。
@@ -737,15 +991,27 @@ class _Parser:
 
     def _read_image(self) -> TextureImage:
         r = self.r
-        if r.version >= 112 or r.brackets:
-            cls = r.string()
-            if cls != "osg::Image":
-                raise OsgbError(
-                    f"{r.path}: Texture 的 Image 类名为 {cls!r}，预期 osg::Image。")
+        # Image 类名字段自适应：version>=112 / brackets 时有，
+        # 旧版无；窥探字符串决定，不靠版本猜。
+        peeked = self._peek_string(r.pos)
+        if peeked and peeked[0] == "osg::Image":
+            r.string()
         uid = r.u32()
         if uid in r.shared:
             return r.shared[uid]  # type: ignore[return-value]
         tex = TextureImage()
+        self._read_image_body(tex)
+        r.shared[uid] = tex
+        return tex
+
+    def cls_image(self, class_name: str) -> TextureImage:
+        # Image 作为独立对象出现（类名/id 已由 read_object 读掉）
+        tex = TextureImage()
+        self._read_image_body(tex)
+        return tex
+
+    def _read_image_body(self, tex: TextureImage) -> None:
+        r = self.r
         tex.filename = r.string()
         r.i32()  # WriteHint
         data_kind = r.i32()  # 0=原始像素 1=内嵌图像文件 2=外部引用
@@ -758,13 +1024,32 @@ class _Parser:
             self._read_raw_image(tex)
         elif data_kind == 2:
             r.i32()  # 外部引用占位
-            r.warnings.append(
-                f"纹理 {tex.filename!r} 为外部引用、未内嵌，颜色将退化为材质色")
+            self._load_external_texture(tex)
         else:
             raise OsgbError(
                 f"{r.path}: Image 数据类型 {data_kind} 不支持（文件 {tex.filename!r}）。")
-        r.shared[uid] = tex
-        return tex
+
+    def _load_external_texture(self, tex: TextureImage) -> None:
+        """外部纹理引用：尝试在 .osgb 同目录/相对路径加载真实图片文件。"""
+        r = self.r
+        candidates = []
+        if tex.filename:
+            base = Path(r.path).parent
+            candidates.append(base / tex.filename)
+            candidates.append(base / Path(tex.filename).name)
+            candidates.append(base.parent / Path(tex.filename).name)
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    blob = cand.read_bytes()
+                    tex.embedded_bytes = blob
+                    self._decode_embedded(tex, blob)
+                    return
+            except Exception:  # noqa: BLE001 - 加载失败退化为材质色并警告
+                break
+        r.warnings.append(
+            f"纹理 {tex.filename!r} 为外部引用且同目录未找到该文件，"
+            "颜色将退化为材质色")
 
     def _decode_embedded(self, tex: TextureImage, blob: bytes) -> None:
         try:
@@ -780,24 +1065,49 @@ class _Parser:
         r = self.r
         r.i32()  # origin
         s, t, _depth = r.i32(), r.i32(), r.i32()
-        r.i32()  # internalFormat
+        internal_format = r.i32()
         pixel_format = r.i32()
         data_type = r.i32()
-        r.i32()  # packing
+        packing = r.i32()
         r.i32()  # allocationMode
         size = r.i32()
         raw = r.read_bytes(size, "原始像素数据")
         tex.width, tex.height = s, t
+        if s <= 0 or t <= 0:
+            raise OsgbError(f"{r.path}: 原始像素纹理尺寸不合理 {s}x{t}。")
+        # DXT/S3TC 压缩纹理（internalFormat 或 pixelFormat 标记）
+        dxt = {0x83F0: 1, 0x83F1: 1, 0x83F2: 3, 0x83F3: 5}.get(
+            internal_format) or {0x83F0: 1, 0x83F1: 1, 0x83F2: 3,
+                                 0x83F3: 5}.get(pixel_format)
+        if dxt:
+            tex.image = _decode_dxt(raw, s, t, dxt)
+            return
         # GL 像素格式 -> 通道数；行序为自下而上，需翻转
-        channels = {0x1903: 1, 0x1906: 1, 0x1907: 3, 0x1908: 4,
+        channels = {0x1903: 1, 0x1906: 1, 0x8227: 2, 0x1907: 3, 0x1908: 4,
                     0x80E0: 3, 0x80E1: 4, 0x1909: 1, 0x190A: 2}.get(pixel_format)
-        if channels is None or data_type != 0x1401 or s <= 0 or t <= 0 \
-                or size < s * t * channels:
+        dtype = {0x1400: np.int8, 0x1401: np.uint8, 0x1402: np.int16,
+                 0x1403: np.uint16, 0x1404: np.int32, 0x1405: np.uint32,
+                 0x1406: np.float32, 0x140B: np.float16}.get(data_type)
+        if channels is None or dtype is None:
             raise OsgbError(
                 f"{r.path}: 原始像素纹理格式不支持（pixelFormat=0x{pixel_format:x}, "
                 f"dataType=0x{data_type:x}, {s}x{t}），请用 --backend osgconv。")
-        arr = np.frombuffer(raw[:s * t * channels], dtype=np.uint8)
-        arr = arr.reshape(t, s, channels).astype(np.float32) / 255.0
+        itemsize = np.dtype(dtype).itemsize
+        row_bytes = s * channels * itemsize
+        align = packing if packing in (1, 2, 4, 8) else 1
+        stride = (row_bytes + align - 1) // align * align
+        if size < stride * (t - 1) + row_bytes:
+            raise OsgbError(
+                f"{r.path}: 原始像素数据不足（{size} 字节，{s}x{t} 需要 "
+                f"{stride * (t - 1) + row_bytes}）。")
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        rows = np.lib.stride_tricks.as_strided(
+            buf, shape=(t, row_bytes), strides=(stride, 1))
+        arr = rows.copy().view(np.dtype(dtype).newbyteorder("<"))
+        arr = arr.reshape(t, s, channels).astype(np.float64)
+        if np.issubdtype(np.dtype(dtype), np.integer):
+            arr /= float(np.iinfo(dtype).max)
+        arr = np.clip(arr, 0.0, 1.0).astype(np.float32)
         arr = arr[::-1]  # GL 原点在左下 -> 图像行序
         if pixel_format in (0x80E0, 0x80E1):  # BGR/BGRA -> RGB
             arr = arr[:, :, [2, 1, 0]]
@@ -810,7 +1120,7 @@ class _Parser:
         tex.image = np.ascontiguousarray(arr)
 
     # -- 数组 / primitive ---------------------------------------------------
-    def _read_inline_array(self) -> np.ndarray:
+    def _read_inline_array(self, expected_comps: int | None = None) -> np.ndarray:
         """version < 112 内联数组：bool + id + type code + count + data
         + bool + binding。共享 id 直接返回缓存（此时无后续字段）。"""
         r = self.r
@@ -822,13 +1132,25 @@ class _Parser:
         type_code = r.i32()
         count = r.u32()
         spec = _ARRAY_TYPE_CODES.get(type_code)
-        if spec is None:
+        if spec is None and not r.brackets:
             raise OsgbError(
                 f"{r.path}: 不支持的内联数组 type code {type_code}"
                 f"（version {r.version}，偏移 {r.pos}）。")
-        comps, dtype = spec
         if r.brackets:
-            r.bracket_end()  # 数据块 bracket（version 100 实测）
+            end = r.bracket_end()  # 数据块 bracket（version 100 实测）
+            if spec is None:
+                # 未知 type code：用 bracket 数据字节数 + 期望分量数推导
+                data_bytes = end - r.pos
+                spec = _infer_array_spec(data_bytes, count, expected_comps)
+                if spec is None:
+                    raise OsgbError(
+                        f"{r.path}: 不支持的内联数组 type code {type_code}"
+                        f"（version {r.version}，偏移 {r.pos}，"
+                        f"数据 {data_bytes} 字节 / {count} 元素无法推导类型）。")
+                r.warnings.append(
+                    f"内联数组 type code {type_code} 未知，已按 bracket "
+                    f"推导为 {spec[0]} 分量 {np.dtype(spec[1]).name}")
+        comps, dtype = spec
         data = r.vec(count * comps, dtype).reshape(count, comps)
         r.bool()  # normalize 标志（实测）
         r.i32()   # binding
@@ -847,9 +1169,30 @@ class _Parser:
         self.read_object_field()  # BufferObject
         r.i32()   # Binding
         r.bool()  # Normalize
-        r.bool()  # 附加标志（实测 version 161）
-        count = r.u32()
         comps, dtype = _ARRAY_CLASSES[class_name]
+        # Normalize 后附加标志有无随版本变化（161 实测有）：用 bracket
+        # 块尾校验两种对齐，选数据恰好填满块尾的一种；无 bracket 时
+        # 按 count 合理性判断。
+        end = r.block_ends[-1] if r.block_ends else None
+        chosen = None
+        for extra in (1, 0):
+            if r.pos + extra + 4 > len(r.data):
+                continue
+            count = struct.unpack_from("<I", r.data, r.pos + extra)[0]
+            data_end = r.pos + extra + 4 + count * comps * np.dtype(dtype).itemsize
+            if end is not None:
+                if data_end == end:
+                    chosen = (extra, count)
+                    break
+            elif count <= 50_000_000 and data_end <= len(r.data):
+                chosen = (extra, count)
+                break
+        if chosen is None:
+            # 退回 161 布局，让上层 bracket 校验/报错处理
+            chosen = (1, struct.unpack_from("<I", r.data, r.pos + 1)[0])
+        extra, count = chosen
+        r.skip(extra, "Array 附加标志")
+        r.u32()  # count（已窥探校验）
         return r.vec(count * comps, dtype).reshape(count, comps)
 
     def cls_buffer_object(self, class_name: str) -> dict:
@@ -858,7 +1201,12 @@ class _Parser:
         self.read_object_base(holder)
         r.u32()   # Target
         r.u32()   # Usage
-        r.bool()  # 附加标志（实测 version 161）
+        # 尾部附加标志随版本变化：有 bracket 直接跳到块尾
+        end = r.block_ends[-1] if r.block_ends else None
+        if end is not None and r.pos <= end:
+            r.pos = end
+        else:
+            r.bool()  # 附加标志（实测 version 161）
         return {"kind": "buffer_object"}
 
     def _read_inline_primitive(self) -> tuple[np.ndarray, int]:
@@ -893,6 +1241,8 @@ class _Parser:
         if kind == "DrawArrayLengths":
             first = r.i32()
             count = r.u32()
+            if r.brackets:
+                r.bracket_end()  # 长度数据块 bracket（与 DrawElements 一致）
             lengths = r.vec(count, np.int32)
             tris = []
             dropped = 0
@@ -923,9 +1273,33 @@ class _Parser:
         holder = NodeData()
         self.read_object_base(holder)
         self.read_object_field()  # BufferObject
-        r.i32()  # PrimitiveSet 附加字段（实测 version 161，恒为 0）
-        mode = r.u32()
         kind = class_name.rsplit("::", 1)[-1]
+        # PrimitiveSet 附加字段（numInstances，161 实测恒 0）有无随版本
+        # 变化：用 mode 合法性 + bracket 块尾校验两种对齐。
+        end = r.block_ends[-1] if r.block_ends else None
+        dtype = {"DrawElementsUByte": np.uint8, "DrawElementsUShort": np.uint16,
+                 "DrawElementsUInt": np.uint32,
+                 "DrawElementsUInt64": np.uint64}.get(kind)
+        chosen = None
+        for extra in (4, 0):
+            base = r.pos + extra
+            if base + 8 > len(r.data):
+                continue
+            mode = struct.unpack_from("<I", r.data, base)[0]
+            if mode > 9:
+                continue
+            if dtype is not None and end is not None:
+                count = struct.unpack_from("<I", r.data, base + 4)[0]
+                data_start = base + 8 + (4 if r.brackets else 0)
+                if data_start + count * np.dtype(dtype).itemsize == end:
+                    chosen = extra
+                    break
+            elif chosen is None:
+                chosen = extra
+        if chosen is None:
+            chosen = 4
+        r.skip(chosen, "PrimitiveSet 附加字段")
+        mode = r.u32()
         return self._read_primitive_body(kind, mode)
 
     # -- Geometry -----------------------------------------------------------
@@ -988,16 +1362,16 @@ class _Parser:
                           if any(len(t) for t in tris_list)
                           else np.zeros((0, 3), dtype=np.int64))
 
-        def array_field():
+        def array_field(expected_comps=None):
             # ArrayData user: bool + 内联数组（bool+id+...）
             if not r.bool():
                 return None
             if r.brackets:
                 r.bracket_end()  # ArrayData bracket（version 100 实测）
-            return self._read_inline_array()
+            return self._read_inline_array(expected_comps)
 
-        geom.positions = _as_float64(array_field(), 3)
-        geom.normals = _as_float64(array_field(), 3)
+        geom.positions = _as_float64(array_field(3), 3)
+        geom.normals = _as_float64(array_field(3), 3)
         geom.colors = _as_color(array_field())
         array_field()  # SecondaryColorArray
         array_field()  # FogCoordArray
@@ -1012,7 +1386,7 @@ class _Parser:
             for _ in range(count):
                 if r.brackets:
                     r.bracket_end()  # 每项 bracket（version 100 实测）
-                texcoords.append(self._read_inline_array())
+                texcoords.append(self._read_inline_array(2))
             r.finish_bracket(end, "TexCoordArrayList")
         if texcoords and texcoords[0] is not None:
             geom.uvs = _as_float64(texcoords[0], 2)
@@ -1031,12 +1405,13 @@ class _Parser:
 
     def _read_geometry_objects(self, geom: GeometryData) -> None:
         r = self.r
-        # PrimitiveSetList: count + primitive 对象
-        count = r.u32()
+        # PrimitiveSetList: primitive 对象列表（布局自适应）
         tris_list = []
         dropped = 0
-        for _ in range(count):
-            tris, d = self.read_object()
+        for item in self.read_object_list_adaptive():
+            if item is None:
+                continue
+            tris, d = item
             tris_list.append(tris)
             dropped += d
         geom.dropped_primitives = dropped
@@ -1048,15 +1423,11 @@ class _Parser:
         geom.colors = _as_color(self._read_array_object())
         self._read_array_object()  # SecondaryColorArray
         self._read_array_object()  # FogCoordArray
-        # TexCoordArrayList: count + 数组对象
-        count = r.u32()
-        texcoords = [self.read_object() for _ in range(count)]
+        # TexCoordArrayList / VertexAttribArrayList: 数组对象列表（自适应）
+        texcoords = self.read_object_list_adaptive()
         if texcoords and texcoords[0] is not None:
             geom.uvs = _as_float64(texcoords[0], 2)
-        # VertexAttribArrayList: count + 数组对象
-        count = r.u32()
-        for _ in range(count):
-            self.read_object()
+        self.read_object_list_adaptive()
 
     # -- 其它类 -------------------------------------------------------------
     def cls_user_data_container(self, class_name: str) -> NodeData:
@@ -1067,12 +1438,18 @@ class _Parser:
         if r.bool():
             end = r.bracket_end()
             if end is None:
-                raise OsgbError(
-                    f"{r.path}: DefaultUserDataContainer 含 UserData 且无 "
-                    "brackets，纯解析器暂不支持，请用 --backend osgconv。")
-            while r.pos < end:
-                self.read_object()
-            r.finish_bracket(end, "UDC_UserData")
+                # 无 brackets 时尝试 count + 对象序列布局
+                count = r.u32()
+                if count > 10000:
+                    raise OsgbError(
+                        f"{r.path}: DefaultUserDataContainer 含 UserData 且无 "
+                        "brackets，纯解析器暂不支持，请用 --backend osgconv。")
+                for _ in range(count):
+                    self.read_object()
+            else:
+                while r.pos < end:
+                    self.read_object()
+                r.finish_bracket(end, "UDC_UserData")
         # UDC_Descriptions user: bool + count + [bracket] + 字符串
         node.descriptions = self.read_user_list(r.string)
         r.bool()  # 尾部标志（实测 version 161）
@@ -1082,35 +1459,27 @@ class _Parser:
         r = self.r
         node = NodeData(class_name=class_name)
         self.read_object_base(node)
-        name = class_name.rsplit("::", 1)[-1]
-        if name == "StringValueObject":
+        name = class_name.rsplit("::", 1)[-1].removesuffix("ValueObject")
+        if name == "String":
             r.string()
-        elif name in ("BoolValueObject", "CharValueObject", "UCharValueObject"):
-            r.u8()
-        elif name in ("ShortValueObject", "UShortValueObject"):
-            r.skip(2, "ValueObject 值")
-        elif name in ("IntValueObject", "UIntValueObject", "FloatValueObject"):
-            r.skip(4, "ValueObject 值")
-        elif name == "DoubleValueObject":
-            r.skip(8, "ValueObject 值")
-        elif name in ("Vec2fValueObject",):
-            r.skip(8, "ValueObject 值")
-        elif name in ("Vec3fValueObject",):
-            r.skip(12, "ValueObject 值")
-        elif name in ("Vec4fValueObject", "QuatValueObject", "PlaneValueObject"):
-            r.skip(16, "ValueObject 值")
-        elif name in ("Vec2dValueObject",):
-            r.skip(16, "ValueObject 值")
-        elif name in ("Vec3dValueObject",):
-            r.skip(24, "ValueObject 值")
-        elif name in ("Vec4dValueObject",):
-            r.skip(32, "ValueObject 值")
-        elif name == "MatrixfValueObject":
-            r.skip(64, "ValueObject 值")
-        elif name == "MatrixdValueObject":
-            r.skip(128, "ValueObject 值")
-        else:
+            return node
+        sizes = {"Bool": 1, "Char": 1, "UChar": 1, "Short": 2, "UShort": 2,
+                 "Int": 4, "UInt": 4, "Float": 4, "Double": 8,
+                 "Vec2f": 8, "Vec3f": 12, "Vec4f": 16, "Quat": 16,
+                 "Plane": 16, "Vec2d": 16, "Vec3d": 24, "Vec4d": 32,
+                 "Vec2i": 8, "Vec3i": 12, "Vec4i": 16,
+                 "Vec2ui": 8, "Vec3ui": 12, "Vec4ui": 16,
+                 "Vec2s": 4, "Vec3s": 6, "Vec4s": 8,
+                 "Vec2us": 4, "Vec3us": 6, "Vec4us": 8,
+                 "Vec2b": 2, "Vec3b": 3, "Vec4b": 4,
+                 "Vec2ub": 2, "Vec3ub": 3, "Vec4ub": 4,
+                 "Matrixf": 64, "Matrixd": 128, "BoundingBoxf": 24,
+                 "BoundingBoxd": 48, "BoundingSpheref": 16,
+                 "BoundingSphered": 32}
+        if name not in sizes:
+            # 有 brackets 时由 read_object 按块尾跳过
             raise OsgbError(f"{r.path}: 不支持的 ValueObject 类 {class_name}。")
+        r.skip(sizes[name], "ValueObject 值")
         return node
 
     def cls_object_only(self, class_name: str) -> NodeData:
@@ -1146,17 +1515,30 @@ def _as_color(arr):
 
 _CLASS_HANDLERS = {
     "osg::Object": _Parser.cls_object_only,
+    "osg::NodeCallback": _Parser.cls_object_only,
+    "osg::StateAttributeCallback": _Parser.cls_object_only,
+    "osg::Drawable::DrawCallback": _Parser.cls_object_only,
+    "osg::Drawable::CullCallback": _Parser.cls_object_only,
+    "osg::Referenced": _Parser.cls_object_only,
     "osg::Node": _Parser.cls_node,
     "osg::Group": _Parser.cls_group,
     "osg::LOD": _Parser.cls_lod,
     "osg::PagedLOD": _Parser.cls_pagedlod,
     "osg::Geode": _Parser.cls_geode,
     "osg::MatrixTransform": _Parser.cls_matrix_transform,
+    "osg::PositionAttitudeTransform": _Parser.cls_position_attitude_transform,
     "osg::Transform": _Parser.cls_transform,
+    "osg::Switch": _Parser.cls_switch,
+    "osg::Billboard": _Parser.cls_billboard,
+    "osg::LightSource": _Parser.cls_light_source,
     "osg::Geometry": _Parser.cls_geometry,
     "osg::StateSet": _Parser.cls_stateset,
     "osg::Material": _Parser.cls_material,
     "osg::Texture2D": _Parser.cls_texture2d,
+    "osg::Texture1D": _Parser.cls_texture2d,
+    "osg::Texture3D": _Parser.cls_texture2d,
+    "osg::TextureCubeMap": _Parser.cls_texture2d,
+    "osg::Image": _Parser.cls_image,
     "osg::TexEnv": _Parser.cls_simple_attribute,
     "osg::CullFace": _Parser.cls_simple_attribute,
     "osg::BlendFunc": _Parser.cls_simple_attribute,
@@ -1164,6 +1546,20 @@ _CLASS_HANDLERS = {
     "osg::ShadeModel": _Parser.cls_simple_attribute,
     "osg::Depth": _Parser.cls_simple_attribute,
     "osg::AlphaFunc": _Parser.cls_simple_attribute,
+    "osg::PolygonMode": _Parser.cls_simple_attribute,
+    "osg::LineWidth": _Parser.cls_simple_attribute,
+    "osg::Point": _Parser.cls_simple_attribute,
+    "osg::FrontFace": _Parser.cls_simple_attribute,
+    "osg::PolygonOffset": _Parser.cls_simple_attribute,
+    "osg::ColorMask": _Parser.cls_simple_attribute,
+    "osg::LogicOp": _Parser.cls_simple_attribute,
+    "osg::LightModel": _Parser.cls_simple_attribute,
+    "osg::Hint": _Parser.cls_simple_attribute,
+    "osg::Scissor": _Parser.cls_simple_attribute,
+    "osg::Stencil": _Parser.cls_simple_attribute,
+    "osg::TexGen": _Parser.cls_simple_attribute,
+    "osg::ClipPlane": _Parser.cls_simple_attribute,
+    "osg::BlendEquation": _Parser.cls_simple_attribute,
     "osg::DefaultUserDataContainer": _Parser.cls_user_data_container,
     "osg::VertexBufferObject": _Parser.cls_buffer_object,
     "osg::ElementBufferObject": _Parser.cls_buffer_object,
@@ -1178,7 +1574,12 @@ for _cls in _ARRAY_CLASSES:
     _CLASS_HANDLERS[_cls] = _Parser.cls_array
 for _cls in ("String", "Bool", "Char", "UChar", "Short", "UShort", "Int",
              "UInt", "Float", "Double", "Vec2f", "Vec3f", "Vec4f", "Vec2d",
-             "Vec3d", "Vec4d", "Quat", "Plane", "Matrixf", "Matrixd"):
+             "Vec3d", "Vec4d", "Vec2i", "Vec3i", "Vec4i", "Vec2ui", "Vec3ui",
+             "Vec4ui", "Vec2s", "Vec3s", "Vec4s", "Vec2us", "Vec3us",
+             "Vec4us", "Vec2b", "Vec3b", "Vec4b", "Vec2ub", "Vec3ub",
+             "Vec4ub", "Quat", "Plane", "Matrixf", "Matrixd",
+             "BoundingBoxf", "BoundingBoxd", "BoundingSpheref",
+             "BoundingSphered"):
     _CLASS_HANDLERS[f"osg::{_cls}ValueObject"] = _Parser.cls_value_object
 
 
@@ -1199,18 +1600,25 @@ def parse_osgb_bytes(data: bytes, path: str = "<bytes>") -> SceneData:
     reader.brackets = bool(attributes & 0x4)
     reader.pos = 20
     compressor = reader.string()
-    if compressor == "zlib":
+    if compressor not in ("0", ""):
         body = data[reader.pos:]
-        try:
-            decompressed = zlib.decompress(body)
-        except zlib.error:
-            # 有些写入方用 gzip 封装
-            import gzip
-            decompressed = gzip.decompress(body)
+        decompressed = None
+        # 标准为 zlib；个别写入方用 gzip/lzma/bz2 封装，按魔数逐个尝试
+        import bz2
+        import gzip
+        import lzma
+        for decompress in (zlib.decompress, gzip.decompress,
+                           lzma.decompress, bz2.decompress):
+            try:
+                decompressed = decompress(body)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if decompressed is None:
+            raise OsgbError(
+                f"{path}: 不支持的 OSGB 压缩方式 {compressor!r}，"
+                "只支持无压缩与 zlib/gzip/lzma/bz2。")
         reader.data = data[:reader.pos] + decompressed
-    elif compressor not in ("0", ""):
-        raise OsgbError(
-            f"{path}: 不支持的 OSGB 压缩方式 {compressor!r}，只支持无压缩与 zlib。")
 
     parser = _Parser(reader)
     root = parser.read_object()

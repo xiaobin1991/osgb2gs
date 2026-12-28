@@ -172,7 +172,7 @@ python osgb2gs.py model.obj -o model.ply --spacing 0.1 --sog
 
 ## 已验证 / 未验证
 
-### 真实样例验证（2026-12-28，ContextCapture 倾斜摄影数据）
+### 真实样例验证（2026-12-28，主校区36-38号楼部分数据）
 
 样例：3 个 Tile（Tile_+082_-145 / +083_-145 / +082_-146），163 个 .osgb
 （约 19 MB，层级 L16–L23，OSG version 91），`metadata.xml` 为 EPSG:4549、
@@ -219,30 +219,48 @@ SRSOrigin 583617, 3543582, 0，纹理内嵌在 .osgb 中。
 并以样例逐字节逆向 + osgconv 写出的 version 161 文件对照校准。
 
 - **覆盖类**：PagedLOD / LOD / Group / Geode / Geometry / MatrixTransform /
-  Transform / Node / StateSet / Material / Texture2D / Image（内嵌
-  JPEG·PNG、外部引用、原始像素 RGB/RGBA/BGR/BGRA/灰度等）/ TexEnv /
-  CullFace / BlendFunc / BlendColor / ShadeModel / Depth / AlphaFunc /
+  PositionAttitudeTransform / Switch / Billboard / LightSource / Transform /
+  Node / StateSet / Material / Texture1D·2D·3D·CubeMap / Image（内嵌
+  JPEG·PNG 等 Pillow 可解码格式、外部引用自动加载同目录文件、原始像素
+  RGB/RGBA/BGR/BGRA/RG/灰度、DXT1/DXT3/DXT5 压缩纹理、半浮点/浮点/
+  16·32 位整数像素、行对齐 packing）/ TexEnv / CullFace / BlendFunc /
+  BlendColor / BlendEquation / ShadeModel / Depth / AlphaFunc /
+  PolygonMode / LineWidth / Point / FrontFace / PolygonOffset / ColorMask /
+  LogicOp / LightModel / Hint / Scissor / Stencil / TexGen / ClipPlane /
   DefaultUserDataContainer / 各类 ValueObject / Vertex·ElementBufferObject /
   各类数组对象；DrawElements UByte/UShort/UInt/UInt64、DrawArrays、
   DrawArrayLengths，三角形/条带/扇形/多边形/四边形/四边形条带转索引三角形
-  （点/线丢弃并计数）；共享对象 id、节点变换矩阵累乘、PagedLOD 子文件引用。
-- **版本处理**：文件头 magic/type/version/attributes/compressor（无压缩与
-  zlib）；binary brackets（attributes bit 4）下未知类/未知字段按块大小跳过
-  并警告，无 brackets 时遇到不支持的类明确中文报错（类名+文件+偏移），
-  绝不静默产出错误几何；解析结束偏移必须与文件长度一致。
+  （点/线丢弃并计数）；共享对象 id、节点变换矩阵累乘、PagedLOD 子文件引用；
+  Geometry 直接挂在 Group 下（154+ Drawable 成 Node）也可收集。
+- **版本处理**：文件头 magic/type/version/attributes/compressor（无压缩、
+  zlib，个别写入方的 gzip/lzma/bz2 封装按魔数尝试）；binary brackets
+  （attributes bit 4）下未知类按块大小跳过并警告，已知类布局不符时也只
+  跳过该对象而非整文件失败；无 brackets 时遇到不支持的类明确中文报错
+  （类名+文件+偏移）；解析结束偏移必须与文件长度一致。
   version < 112 的内联数组/primitive 特殊格式与 version >= 112 的对象化
   数组/primitive 均已实现；纹理 swizzle（98+）、bracket 块大小 int64
-  （149+）、Drawable 成为 Node（154+）已按版本分支。
-  **已实测**：version 91 真实样例全量、version 161（osgconv 写出，含
-  MatrixTransform、DrawArrays/DrawArrayLengths/DrawElementsUByte、法线/
-  顶点色/UV、内嵌/原始/外部纹理）。
-  **未实测**：version 80–90、92–160 的真实文件（按已知版本阈值分支，
-  112–153 区间靠 brackets 跳过未知字段）；DJI Terra 的 Block 布局
-  （version 131、根节点 Group、数组对象化）按 112+ 布局解析但**未经真实
-  DJI 数据验证**；version 149+ 的 int64 bracket 已实现但只在 161 验证；
-  DXT/S3TC 等压缩原始纹理、外部纹理文件自动加载不支持（外部引用会警告
-  并退化为材质色）；version >= 112 且无 brackets 的 Texture2D 会明确报错
-  而非猜测尾部长度。遇到不支持文件请用 `--backend osgconv` 回退。
+  （149+）、Drawable 成为 Node（154+）已按版本分支。多个布局细节改为
+  自适应探测而非按版本猜：Image 类名字段有无、对象列表 bool/count 两种
+  布局、对象化数组/primitive 的附加字段对齐（用 bracket 块尾校验）、
+  内联数组未知 type code（用 bracket 数据字节数推导分量/dtype）。
+  **已实测（真实文件）**：version 91 ContextCapture 样例全量 163 文件；
+  version 100 单瓦片（61 顶点/75 三角/512 纹理，brackets 布局）；
+  version 80 单瓦片（134 顶点/173 三角/1024 纹理）；version 161
+  （osgconv 写出，含 MatrixTransform、DrawArrays/DrawArrayLengths/
+  DrawElementsUByte、法线/顶点色/UV、内嵌/原始/外部纹理）。
+  **合成字节流验证**（tests/test_osgb_reader.py）：内联 DrawElements
+  UByte/UShort/UInt64、DrawArrays 条带、DrawArrayLengths、
+  PositionAttitudeTransform、Switch、Group 直挂 Geometry、DXT1/DXT5
+  解码、原始像素行对齐、外部纹理同目录加载、Image 类名自适应、
+  对象化数组/primitive 两种对齐、未知内联数组 type code 推导、
+  version 131 风格对象化 Geometry、gzip 封装体。
+  **未实测**：DJI Terra / 大疆智图（version 131、Block 布局）、Pix4D、
+  Metashape、瞰景 Smart3D 等软件的真实文件（按 112+ 对象化布局 +
+  brackets 自适应解析，**未经真实数据验证**）；version 92–99、101–160
+  真实文件；ETC/ASTC/BC7 等其它压缩纹理不支持；version >= 112 且无
+  brackets 的 Texture2D 尾部长度靠版本分支、可能明确报错而非猜测。
+  遇到不支持文件请用 `--backend osgconv` 回退，或把报错文件提供给开发者
+  以便扩展解析器。
 - **163 文件逐个纯解析**：163/163 成功，耗时约 0.63 s；合计顶点 308,095、
   三角形 396,499、纹理 162 张（1 个空瓦片无几何/纹理）。
   逐文件明细在开发机 `sample-output/pure-parse-163.csv`（不随工具分发）。
